@@ -15,6 +15,7 @@ import {
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { assistantFrame } from "../src/transcript.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -800,4 +801,91 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("reports the upstream request model and keeps a warm process for frames that carry it", async () => {
+  const usage = { input_tokens: 2, output_tokens: 1 };
+  const events = [
+    { type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } },
+    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+    { type: "message_stop" },
+  ];
+  const server = http.createServer(async (request, response) => {
+    for await (const _chunk of request);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-model-")));
+  const executable = join(root, "fake-claude.mjs");
+  const processLog = join(root, "processes.log");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+import {appendFileSync} from "node:fs";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+appendFileSync(process.env.PROCESS_LOG, \`\${process.pid}\\n\`);
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+const messages = [];
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user" && frame.type !== "assistant") continue;
+  messages.push({role: frame.message.role, content: frame.message.content});
+  if (frame.type === "assistant") continue;
+  if (frame.shouldQuery === false) {
+    console.log(JSON.stringify({type: "result", num_turns: 0}));
+    continue;
+  }
+  const response = await fetch(\`\${process.env.ANTHROPIC_BASE_URL}/v1/messages\`, {
+    method: "POST",
+    body: JSON.stringify({model: "claude-resolved-1", messages}),
+  });
+  await response.text();
+  messages.push({role: "assistant", content: [{type: "text", text: "ok"}]});
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  const user = (value: string, shouldQuery?: false): NativeFrame => ({
+    type: "user",
+    message: { role: "user", content: [text(value)] },
+    ...(shouldQuery === false ? { shouldQuery } : {}),
+  });
+  const common = {
+    model: "sonnet",
+    cwd: root,
+    systemPrompt: "system",
+    manifest: [],
+    extraBody: { tools: [] },
+    env: { PI_CLAUDE_CODE_COMMAND: executable, PROCESS_LOG: processLog },
+    upstreamUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+    timeoutMs: 5_000,
+    sessionId: "model-session",
+  };
+
+  try {
+    const first = await runClaudeRequest({ ...common, frames: [user("one")] });
+    assert.equal(first.requestModel, "claude-resolved-1");
+
+    await runClaudeRequest({
+      ...common,
+      frames: [user("one", false), assistantFrame(first.message.content, first.requestModel), user("two")],
+    });
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 1);
+  } finally {
+    await closeClaudeProcesses();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -43,6 +43,7 @@ interface ReplayCarrier {
   message: NativeMessage;
   projection: AssistantProjection;
   initialSystemMessages?: unknown[];
+  requestModel?: string;
 }
 
 interface AssistantProjection {
@@ -204,39 +205,44 @@ function assistantContent(message: AssistantMessage): NativeContentBlock[] {
   return canonicalAssistantContent(message);
 }
 
+/**
+ * Claude Code drops thinking blocks from a replayed assistant frame unless its
+ * model is the model id of the current request.
+ */
+export function assistantFrame(content: unknown[], model?: string): NativeFrame {
+  return { type: "assistant", message: { role: "assistant", content, ...(model ? { model } : {}) } };
+}
+
 export function prepareFrames(messages: Message[]): NativeFrame[] {
   const frames: NativeFrame[] = [];
 
   for (const message of messages) {
     if (message.role === "system") continue;
 
-    let role: "user" | "assistant";
-    let blocks: unknown[];
-
-    if (message.role === "user") {
-      role = "user";
-      blocks = userContent(message.content);
-    } else if (message.role === "assistant") {
-      role = "assistant";
-      blocks = assistantContent(message);
-    } else {
-      role = "user";
-      blocks = [
-        {
-          type: "tool_result",
-          tool_use_id: message.toolCallId,
-          content: toolResultContent(message),
-          is_error: message.isError,
-        },
-      ];
+    if (message.role === "assistant") {
+      const content = assistantContent(message);
+      if (content.length > 0) frames.push(assistantFrame(content, replayCarrier(message)?.requestModel));
+      continue;
     }
+
+    const blocks =
+      message.role === "user"
+        ? userContent(message.content)
+        : [
+            {
+              type: "tool_result",
+              tool_use_id: message.toolCallId,
+              content: toolResultContent(message),
+              is_error: message.isError,
+            },
+          ];
 
     if (blocks.length === 0) continue;
     const previous = frames.at(-1);
-    if (role === "user" && previous?.type === "user") {
+    if (previous?.type === "user") {
       previous.message.content.push(...blocks);
     } else {
-      frames.push({ type: role, message: { role, content: blocks } });
+      frames.push({ type: "user", message: { role: "user", content: blocks } });
     }
   }
 
@@ -416,6 +422,7 @@ export function makeReplayDiagnostic(
   message: NativeMessage,
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
+  requestModel?: string,
 ) {
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
@@ -426,6 +433,7 @@ export function makeReplayDiagnostic(
         message: clone(message),
         projection: assistantProjection(output),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
+        ...(requestModel ? { requestModel } : {}),
       },
     },
   };

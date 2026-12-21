@@ -19,7 +19,7 @@ import type {
   NativeResult,
   NativeUsage,
 } from "./native-types.ts";
-import type { NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
+import { assistantFrame, type NativeSystemInjection, type ToolManifestEntry } from "./transcript.ts";
 
 export const INSTALL_HINT =
   "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code` " +
@@ -78,6 +78,8 @@ export interface RunClaudeOutput {
     requestId?: string;
   };
   initialSystemMessages?: unknown[];
+  /** Model id Claude Code sent upstream for this turn. */
+  requestModel?: string;
   /** Latest plan-limit status Claude Code reported for this turn. */
   rateLimit?: RateLimitInfo;
 }
@@ -652,14 +654,23 @@ interface NativeRequestMessage {
   content?: unknown;
 }
 
-function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | undefined {
+function requestPayload(body: Buffer | undefined): { messages?: unknown; model?: unknown } | undefined {
   if (!body) return undefined;
   try {
-    const payload = JSON.parse(body.toString("utf8")) as { messages?: unknown };
-    return Array.isArray(payload.messages) ? (payload.messages as NativeRequestMessage[]) : undefined;
+    return JSON.parse(body.toString("utf8")) as { messages?: unknown; model?: unknown };
   } catch {
     return undefined;
   }
+}
+
+function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | undefined {
+  const messages = requestPayload(body)?.messages;
+  return Array.isArray(messages) ? (messages as NativeRequestMessage[]) : undefined;
+}
+
+function requestModel(body: Buffer | undefined): string | undefined {
+  const model = requestPayload(body)?.model;
+  return typeof model === "string" && model ? model : undefined;
 }
 
 function deriveInitialSystemMessages(body: Buffer | undefined): unknown[] | undefined {
@@ -1092,19 +1103,16 @@ class ClaudeProcess {
     this.expiryTimer.unref?.();
   }
 
-  commit(input: RunClaudeInput, message: NativeMessage): boolean {
+  commit(input: RunClaudeInput, output: RunClaudeOutput): boolean {
     // Claude Code executes MCP calls internally before emitting its max-turns
     // result. Our inert MCP response is therefore part of its hidden history,
     // while Pi will append the real tool result. That state is not a faithful
     // continuation and must be discarded; the next request replays from Pi.
-    if (message.content.some((block) => block.type === "tool_use")) {
+    if (output.message.content.some((block) => block.type === "tool_use")) {
       this.tipHash = undefined;
       return false;
     }
-    this.tipHash = frameHistoryHash([
-      ...input.frames,
-      { type: "assistant", message: { role: "assistant", content: message.content } },
-    ]);
+    this.tipHash = frameHistoryHash([...input.frames, assistantFrame(output.message.content, output.requestModel)]);
     return true;
   }
 
@@ -1251,6 +1259,7 @@ class ClaudeProcess {
         },
         initialSystemMessages:
           input.initialSystemMessages ?? deriveInitialSystemMessages(this.relay.originalRequestBody),
+        requestModel: requestModel(this.relay.originalRequestBody),
         rateLimit,
       };
     } finally {
@@ -1394,7 +1403,7 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   const acquired = await acquireProcess(input, plan);
   try {
     const output = await acquired.worker.run(input, acquired.continuation);
-    const stable = acquired.worker.commit(input, output.message);
+    const stable = acquired.worker.commit(input, output);
     if (
       stable &&
       acquired.retained &&

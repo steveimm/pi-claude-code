@@ -53,11 +53,6 @@ tool-use boundaries fall back to a fresh process, which replays Pi's full
 conversation. At most two processes are retained, and no process is retained
 for more than five minutes.
 
-Claude Code drops thinking blocks from a replayed assistant message unless the
-message names the model id of the current request. Each assistant message
-therefore stores the model id Claude Code sent upstream for it, and replay puts
-that id on the frame.
-
 ## Local turn relay
 
 Each Claude Code worker receives an `ANTHROPIC_BASE_URL` that points to a

@@ -64,7 +64,6 @@ test("prepares replay frames and groups tool results", () => {
   assert.equal(frames.length, 3);
   assert.equal(frames[0]?.shouldQuery, false);
   assert.equal(frames[1]?.type, "assistant");
-  assert.equal("model" in frames[1]!.message, false);
   assert.equal((frames[1]?.message.content[2] as { name: string }).name, `${TOOL_PREFIX}read`);
   assert.equal(frames[2]?.message.content.length, 2);
   assert.equal(frames[2]?.shouldQuery, undefined);
@@ -94,7 +93,7 @@ test("replays native signed blocks only while the visible projection is unchange
     stop_reason: "end_turn",
   };
   const nativeSystems = [{ role: "system", content: [{ type: "text", text: "environment" }] }];
-  assistant.diagnostics = [makeReplayDiagnostic(native, assistant, nativeSystems, "claude-sonnet-5-5") as never];
+  assistant.diagnostics = [makeReplayDiagnostic(native, assistant, nativeSystems) as never];
 
   assert.deepEqual(getInitialSystemMessages([assistant]), nativeSystems);
   const original = prepareFrames([
@@ -103,8 +102,6 @@ test("replays native signed blocks only while the visible projection is unchange
     { role: "user", content: "again", timestamp: 2 },
   ]);
   assert.equal((original[1]?.message.content[0] as { extra?: string }).extra, "preserved");
-  // Claude Code keeps replayed thinking only for a frame naming the request model.
-  assert.equal(original[1]?.message.model, "claude-sonnet-5-5");
 
   assistant.content[1] = { type: "text", text: "edited" };
   const edited = prepareFrames([

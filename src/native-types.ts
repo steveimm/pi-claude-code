@@ -37,8 +37,6 @@ export interface NativeFrame {
   message: {
     role: "user" | "assistant";
     content: unknown[];
-    /** Model id of the request that produced an assistant message. */
-    model?: string;
   };
   shouldQuery?: false;
 }
